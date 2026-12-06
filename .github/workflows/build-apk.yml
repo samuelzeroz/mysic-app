@@ -1,0 +1,59 @@
+name: Build Mysic APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Code laden
+        uses: actions/checkout@v4
+
+      - name: Node.js einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Java 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Capacitor installieren
+        run: npm install
+
+      - name: Android-Projekt erzeugen
+        run: npx cap add android
+
+      - name: Hintergrund-Rechte eintragen
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms =
+              "    <uses-permission android:name=\"android.permission.WAKE_LOCK\" />\n" +
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />\n" +
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />\n";
+            xml = xml.replace("<application", perms + "\n    <application");
+            fs.writeFileSync(p, xml);
+          '
+
+      - name: Web-Code synchronisieren
+        run: npx cap sync android
+
+      - name: APK bauen
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: APK zum Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mysic-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk

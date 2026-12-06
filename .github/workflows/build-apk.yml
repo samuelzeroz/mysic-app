@@ -29,19 +29,217 @@ jobs:
       - name: Android-Projekt erzeugen
         run: npx cap add android
 
-      - name: Hintergrund-Rechte eintragen
+      - name: Hintergrund-Service erstellen
         run: |
-          node -e '
-            const fs = require("fs");
-            const p = "android/app/src/main/AndroidManifest.xml";
-            let xml = fs.readFileSync(p, "utf8");
-            const perms =
-              "    <uses-permission android:name=\"android.permission.WAKE_LOCK\" />\n" +
-              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />\n" +
-              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />\n";
-            xml = xml.replace("<application", perms + "\n    <application");
-            fs.writeFileSync(p, xml);
-          '
+          cat << 'EOF' > android/app/src/main/java/com/mysic/app/BackgroundAudioService.java
+          package com.mysic.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+          import androidx.core.app.NotificationCompat;
+
+          public class BackgroundAudioService extends Service {
+              private static final String CHANNEL_ID = "mysic_playback_channel";
+              private static final int NOTIFICATION_ID = 1001;
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  createNotificationChannel();
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  if (pm != null) {
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mysic::AudioWakeLock");
+                      wakeLock.setReferenceCounted(false);
+                  }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  if (wakeLock != null && !wakeLock.isHeld()) {
+                      wakeLock.acquire();
+                  }
+
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                  }
+                  PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+                  Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("Mysic")
+                      .setContentText("Hintergrund-Wiedergabe aktiv")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentIntent(pendingIntent)
+                      .setOngoing(true)
+                      .setSilent(true)
+                      .build();
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification);
+                  }
+
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                      stopForeground(STOP_FOREGROUND_REMOVE);
+                  } else {
+                      stopForeground(true);
+                  }
+                  stopSelf();
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (wakeLock != null && wakeLock.isHeld()) {
+                      wakeLock.release();
+                  }
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              private void createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationChannel channel = new NotificationChannel(
+                          CHANNEL_ID,
+                          "Mysic Wiedergabe",
+                          NotificationManager.IMPORTANCE_LOW
+                      );
+                      channel.setDescription("Hält die Musik im Hintergrund aktiv");
+                      channel.setSound(null, null);
+                      NotificationManager manager = getSystemService(NotificationManager.class);
+                      if (manager != null) {
+                          manager.createNotificationChannel(channel);
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: MainActivity für Hintergrund-Audio patchen
+        run: |
+          cat << 'EOF' > android/app/src/main/java/com/mysic/app/MainActivity.java
+          package com.mysic.app;
+
+          import android.Manifest;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.webkit.WebView;
+          import android.widget.FrameLayout;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  WebView webView = getBridge().getWebView();
+                  if (webView != null) {
+                      webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                      ViewGroup parent = (ViewGroup) webView.getParent();
+                      if (parent != null) {
+                          int index = parent.indexOfChild(webView);
+                          ViewGroup.LayoutParams lp = webView.getLayoutParams();
+                          parent.removeView(webView);
+                          FrameLayout keepAliveWrapper = new FrameLayout(this) {
+                              @Override
+                              public void dispatchWindowVisibilityChanged(int visibility) {
+                                  if (!MainActivity.this.isFinishing() && !MainActivity.this.isDestroyed()) {
+                                      super.dispatchWindowVisibilityChanged(View.VISIBLE);
+                                  } else {
+                                      super.dispatchWindowVisibilityChanged(visibility);
+                                  }
+                              }
+                          };
+                          keepAliveWrapper.addView(webView, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT
+                          ));
+                          parent.addView(keepAliveWrapper, index, lp);
+                      }
+                  }
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                              != PackageManager.PERMISSION_GRANTED) {
+                          ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
+                      }
+                  }
+
+                  startAudioService();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  startAudioService();
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      getBridge().getWebView().resumeTimers();
+                  }
+              }
+
+              private void startAudioService() {
+                  try {
+                      Intent serviceIntent = new Intent(this, BackgroundAudioService.class);
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(serviceIntent);
+                      } else {
+                          startService(serviceIntent);
+                      }
+                  } catch (Exception ignored) {
+                  }
+              }
+          }
+          EOF
+
+      - name: AndroidManifest patchen
+        run: |
+          node << 'EOF'
+          const fs = require("fs");
+          const p = "android/app/src/main/AndroidManifest.xml";
+          let xml = fs.readFileSync(p, "utf8");
+          const perms = [
+            '    <uses-permission android:name="android.permission.WAKE_LOCK" />',
+            '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+            '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />',
+            '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />'
+          ].join("\n");
+          const service = '        <service android:name=".BackgroundAudioService" android:enabled="true" android:exported="false" android:foregroundServiceType="mediaPlayback" />';
+          xml = xml.replace("<application", perms + "\n\n    <application");
+          xml = xml.replace("</application>", service + "\n    </application>");
+          fs.writeFileSync(p, xml);
+          EOF
 
       - name: Web-Code synchronisieren
         run: npx cap sync android

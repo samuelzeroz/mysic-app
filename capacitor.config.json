@@ -1,0 +1,9 @@
+{
+  "appId": "com.mysic.app",
+  "appName": "Mysic",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#0b0b0e",
+    "allowMixedContent": true
+  }
+}
